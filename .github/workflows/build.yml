@@ -1,0 +1,172 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.5
+      - name: Create Android project
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/gpscam/app
+          cp "$(ls *.html | head -1)" app/src/main/assets/index.html
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.2.2' apply false }
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'com.gpscam.app'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'com.gpscam.app'
+              minSdk 29
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_17
+              targetCompatibility JavaVersion.VERSION_17
+            }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.8.0' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-feature android:name="android.hardware.camera" android:required="false"/>
+            <application android:label="GPS Camera" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/gpscam/app/MainActivity.java <<'EOF'
+          package com.gpscam.app;
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import androidx.webkit.WebViewAssetLoader;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+            WebView web;
+            PermissionRequest pendingReq;
+            GeolocationPermissions.Callback geoCb;
+            String geoOrigin;
+            static final String[] PERMS = {Manifest.permission.CAMERA, Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION};
+
+            boolean allGranted() {
+              for (String p : PERMS) if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
+              return true;
+            }
+
+            void done(boolean ok) {
+              if (pendingReq != null) { if (ok) pendingReq.grant(pendingReq.getResources()); else pendingReq.deny(); pendingReq = null; }
+              if (geoCb != null) { geoCb.invoke(geoOrigin, ok, false); geoCb = null; }
+            }
+
+            class Bridge {
+              @JavascriptInterface
+              public void save(String dataUrl) { saveImage(dataUrl); }
+            }
+
+            void saveImage(String dataUrl) {
+              try {
+                byte[] bytes = Base64.decode(dataUrl.substring(dataUrl.indexOf(',') + 1), Base64.DEFAULT);
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Images.Media.DISPLAY_NAME, "GPS_" + System.currentTimeMillis() + ".jpg");
+                cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                cv.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/GPSCamera");
+                Uri u = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                OutputStream o = getContentResolver().openOutputStream(u);
+                o.write(bytes);
+                o.close();
+                runOnUiThread(() -> Toast.makeText(this, "Saved to Gallery", Toast.LENGTH_SHORT).show());
+              } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "Save failed", Toast.LENGTH_SHORT).show());
+              }
+            }
+
+            @Override
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
+              web = new WebView(this);
+              setContentView(web);
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setMediaPlaybackRequiresUserGesture(false);
+              s.setGeolocationEnabled(true);
+              web.addJavascriptInterface(new Bridge(), "Android");
+              web.setWebViewClient(new WebViewClient() {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  return loader.shouldInterceptRequest(r.getUrl());
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override
+                public void onPermissionRequest(PermissionRequest r) {
+                  runOnUiThread(() -> {
+                    pendingReq = r;
+                    if (allGranted()) done(true); else requestPermissions(PERMS, 1);
+                  });
+                }
+                @Override
+                public void onGeolocationPermissionsShowPrompt(String o, GeolocationPermissions.Callback c) {
+                  geoOrigin = o;
+                  geoCb = c;
+                  if (allGranted()) done(true); else requestPermissions(PERMS, 1);
+                }
+              });
+              web.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+            }
+
+            @Override
+            public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+              done(allGranted());
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - name: Publish APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
